@@ -1,2 +1,5 @@
+Set fso = CreateObject("Scripting.FileSystemObject")
+appDir = fso.GetParentFolderName(WScript.ScriptFullName)
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell -NoProfile -ExecutionPolicy Bypass -File ""C:\Users\jack\Desktop\fyp\start-app.ps1"" -Quiet", 0, False
+sh.CurrentDirectory = appDir
+sh.Run "powershell -NoProfile -ExecutionPolicy Bypass -File """ & appDir & "\start-app.ps1"" -Quiet", 0, False

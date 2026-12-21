@@ -1,3 +1,4 @@
+import argparse
 import json
 import time
 import re
@@ -8,20 +9,21 @@ from pydantic import BaseModel, Field, field_validator
 from tqdm import tqdm
 
 # ==================== Configuration ====================
-DATA_DIR = Path("data/arxiv_raw")
+DATA_DIR = Path(__file__).resolve().parent / "data" / "arxiv_raw"
 if not DATA_DIR.exists() or not list(DATA_DIR.glob("papers_*.json")):
     raise FileNotFoundError("No arXiv data found. Please run the first-stage script!")
 
 INPUT_JSON = sorted(DATA_DIR.glob("papers_*.json"))[-1]
 print(f"Auto-loaded latest data file: {INPUT_JSON}")
 
-OUTPUT_DIR = Path("data/extracted")
+OUTPUT_DIR = Path(__file__).resolve().parent / "data" / "extracted"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 MODEL_NAME = "qwen2.5:3b"
-MAX_PAPERS = None
 MAX_RETRIES = 2
 TIMEOUT_SECONDS = 90.0
+CHECKPOINT_EVERY = 25          # save partial results every N papers
+NULL_TOKENS = {"N/A", "NA", "NONE", "NULL", "-", ""}
 # ========================================================
 
 client = ollama.Client(timeout=TIMEOUT_SECONDS)
@@ -61,6 +63,22 @@ def normalize_text(text: str) -> str:
     text = re.sub(r'\s+', ' ', text).strip()
     text = text.strip('.,;:()[]{}""\'')
     return text
+
+
+def clean_task(text: str) -> Optional[str]:
+    """Canonical task name: lowercase + collapsed whitespace; None for placeholders."""
+    t = normalize_text(text)
+    if not t or t.upper() in NULL_TOKENS:
+        return None
+    return t.lower()
+
+
+def clean_method(text: str) -> Optional[str]:
+    """Stripped method name; None for empty/placeholder values."""
+    m = normalize_text(text)
+    if not m or m.upper() in NULL_TOKENS:
+        return None
+    return m
 
 
 def try_parse_partial_json(raw: str) -> List[Dict]:
@@ -131,10 +149,17 @@ def extract_from_paper(paper: Dict) -> List[Dict]:
 
             triples = []
             for t in triples_data:
+                method_clean = clean_method(t.get("method"))
+                task_clean = clean_task(t.get("task"))
+                if not method_clean or not task_clean:
+                    continue
+                dataset_clean = normalize_text(t["dataset"]) if t.get("dataset") else None
+                if dataset_clean and dataset_clean.upper() in NULL_TOKENS:
+                    dataset_clean = None
                 triples.append({
-                    "method": normalize_text(t["method"]),
-                    "task": normalize_text(t["task"]),    # keep raw task
-                    "dataset": normalize_text(t["dataset"]) if t.get("dataset") else None,
+                    "method": method_clean,
+                    "task": task_clean,
+                    "dataset": dataset_clean,
                     "confidence": round(float(t.get("confidence", 0.8)), 2),
                     "arxiv_id": paper.get("arxiv_id"),
                     "title": title,
@@ -152,37 +177,87 @@ def extract_from_paper(paper: Dict) -> List[Dict]:
                 return []
 
 
-def main():
+def write_json(path: Path, data) -> None:
+    """Write JSON atomically (temp file + replace) so an interruption never truncates it."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Extract (Method, Task, Dataset) triples from arXiv papers with Ollama."
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="process at most N new papers in this run",
+    )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="continue the newest data/extracted/triples_*.json: skip arxiv_ids already "
+             "present in it and append new results to the same file",
+    )
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be a positive integer")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
     with open(INPUT_JSON, "r", encoding="utf-8") as f:
         papers = json.load(f)
 
-    if MAX_PAPERS is not None:
-        papers = papers[:MAX_PAPERS]
-
-    print(f"Loaded {len(papers)} papers. Starting triple extraction with {MODEL_NAME}...\n")
-
     all_triples = []
+    output_file = None
+    if args.resume:
+        candidates = sorted(OUTPUT_DIR.glob("triples_*.json"))
+        if candidates:
+            output_file = candidates[-1]
+            with open(output_file, "r", encoding="utf-8") as f:
+                all_triples = json.load(f)
+            print(f"Resuming {output_file.name}: {len(all_triples)} triples already extracted")
+        else:
+            print("No existing triples file found; starting a new output file.")
+
+    done_ids = {t.get("arxiv_id") for t in all_triples}
+    new_papers = [p for p in papers if p.get("arxiv_id") not in done_ids]
+    skipped = len(papers) - len(new_papers)
+    if args.limit is not None:
+        new_papers = new_papers[:args.limit]
+    papers = new_papers
+
+    if output_file is None:
+        timestamp = time.strftime("%Y%m%d_%H%M")
+        output_file = OUTPUT_DIR / f"triples_{timestamp}.json"
+
+    print(f"Loaded {len(done_ids)} previously extracted IDs; skipping {skipped} papers.")
+    print(f"Loaded {len(papers)} papers to process. Starting triple extraction with {MODEL_NAME}...\n")
+
     failed_ids = []
     success_count = 0
+    processed = 0
 
     for paper in tqdm(papers, desc="Extraction progress", ncols=100):
         triples = extract_from_paper(paper)
+        processed += 1
         if triples:
             all_triples.extend(triples)
             success_count += 1
         else:
             failed_ids.append(paper.get("arxiv_id", "unknown"))
 
+        if processed % CHECKPOINT_EVERY == 0:
+            write_json(output_file, all_triples)
         time.sleep(0.2)
 
-    timestamp = time.strftime("%Y%m%d_%H%M")
-    output_file = OUTPUT_DIR / f"triples_{timestamp}.json"
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(all_triples, f, ensure_ascii=False, indent=2)
+    write_json(output_file, all_triples)
 
     if failed_ids:
-        failed_file = OUTPUT_DIR / f"failed_{timestamp}.txt"
+        suffix = output_file.stem[len("triples_"):] if output_file.stem.startswith("triples_") else output_file.stem
+        failed_file = OUTPUT_DIR / f"failed_{suffix}.txt"
         with open(failed_file, "w", encoding="utf-8") as f:
             f.write("\n".join(failed_ids))
 

@@ -140,7 +140,8 @@ TOPICS = {
 #   python arxiv_kg_build.py --days 0              (no time limit at all)
 MAX_RESULTS_PER_TOPIC = 100     # papers per topic (30 in the shipped run)
 DAYS_BACK = 900                # last N days of submissions; 0 = no limit
-OUTPUT_DIR = Path("data/arxiv_raw")
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "data" / "arxiv_raw"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Rate limiting — arXiv asks for no more than one request every 3 seconds.

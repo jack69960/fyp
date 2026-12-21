@@ -14,7 +14,7 @@ import os
 #      snapshot, so the cloud deployment runs without any database at all.
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 except ImportError:
     pass
 
@@ -52,6 +52,93 @@ NODE_COLORS = {
     "Task":   "#F4D03F",   # yellow
     "Dataset":"#E85C4C",   # red
 }
+
+# Edge colours keyed by relationship type (see Legend in the sidebar)
+EDGE_COLORS = {
+    "PROPOSES":     "#4C9BE8",   # blue:   Paper -> Method
+    "ADDRESSES":    "#F4D03F",   # yellow: Paper -> Task
+    "USED_FOR":     "#7ED957",   # green:  Method -> Task
+    "EVALUATED_ON": "#E85C4C",   # red:    Method -> Dataset
+    "USES":         "#C792EA",   # purple: Paper -> Dataset
+}
+EDGE_FALLBACK_COLOR = "#AAAAAA"
+
+# Injected after pyvis writes the page: zoom/pan guards + a reset-view button.
+# vis-network 9.x has no minZoom/maxZoom interaction options, so limits are
+# enforced from the "zoom" event; panning is guarded by re-fitting when the
+# whole graph would otherwise leave the viewport.
+VIEW_GUARD_HTML = """
+<style>
+  #fyp-reset-view {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 999;
+    padding: 6px 12px;
+    border: 1px solid #666;
+    border-radius: 6px;
+    background: rgba(40, 40, 40, 0.88);
+    color: #ffffff;
+    font: 13px/1.4 sans-serif;
+    cursor: pointer;
+  }
+  #fyp-reset-view:hover { background: rgba(75, 75, 75, 0.95); }
+</style>
+<button id="fyp-reset-view" type="button" title="Fit the whole graph back into view">⌂ Reset view</button>
+<script>
+(function () {
+  var MIN_SCALE = 0.15;
+  var MAX_SCALE = 2.5;
+  var MARGIN = 80;
+
+  function fitView() {
+    network.fit({ animation: { duration: 450, easingFunction: "easeInOutQuad" } });
+  }
+
+  function clampZoom() {
+    var scale = network.getScale();
+    var clamped = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
+    if (Math.abs(clamped - scale) > 0.0001) {
+      network.moveTo({ scale: clamped, animation: false });
+    }
+  }
+
+  function graphIsVisible() {
+    var positions = network.getPositions();
+    var ids = Object.keys(positions);
+    if (!ids.length) return true;
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    ids.forEach(function (id) {
+      var p = positions[id];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    });
+    var topLeft = network.canvasToDOM({ x: minX, y: minY });
+    var bottomRight = network.canvasToDOM({ x: maxX, y: maxY });
+    var el = (network.canvas && network.canvas.frame) || document.getElementById("mynetwork");
+    var width = (el && el.clientWidth) || 800;
+    var height = (el && el.clientHeight) || 700;
+    return !(bottomRight.x < MARGIN || topLeft.x > width - MARGIN ||
+             bottomRight.y < MARGIN || topLeft.y > height - MARGIN);
+  }
+
+  function recoverView() {
+    if (!graphIsVisible()) fitView();
+  }
+
+  var button = document.getElementById("fyp-reset-view");
+  if (button) button.addEventListener("click", fitView);
+  network.on("dragEnd", recoverView);
+  network.on("zoom", function () {
+    clampZoom();
+    window.clearTimeout(window.__fypZoomTimer);
+    window.__fypZoomTimer = window.setTimeout(recoverView, 250);
+  });
+})();
+</script>
+"""
 
 # Node sizes: Task largest (visual anchor), Method medium, Paper/Dataset small
 NODE_SIZES = {
@@ -119,6 +206,17 @@ def categorize_task(task_name: str) -> str:
             if kw in t:
                 return category
     return "Other"
+
+
+def csv_download_button(df, filename: str, key: str):
+    """Render a CSV download button (UTF-8 BOM so Excel opens non-ASCII names)."""
+    st.download_button(
+        "⬇️ Download CSV",
+        data=df.to_csv(index=False).encode("utf-8-sig"),
+        file_name=filename,
+        mime="text/csv",
+        key=key,
+    )
 
 
 # ==================== Node/Edge helpers ====================
@@ -284,7 +382,13 @@ def build_pyvis(nodes, edges):
         "font": {"color": "#FFFFFF", "size": 14, "strokeWidth": 2, "strokeColor": "#000000"},
         "borderWidth": 0
       },
-      "interaction": {"hover": true, "tooltipDelay": 100}
+      "interaction": {
+        "hover": true,
+        "tooltipDelay": 100,
+        "dragView": true,
+        "zoomView": true,
+        "keyboard": false
+      }
     }
     """)
 
@@ -301,10 +405,21 @@ def build_pyvis(nodes, edges):
 
     for src, dst, rel in edges:
         # Use title (hover tooltip) rather than label, which would cover the line
-        net.add_edge(src, dst, title=rel)
+        net.add_edge(
+            src, dst,
+            title=rel,
+            color=EDGE_COLORS.get(rel, EDGE_FALLBACK_COLOR),
+        )
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".html", mode="w", encoding="utf-8")
     net.save_graph(tmp.name)
+
+    # Add the reset button and the off-screen recovery guard.
+    with open(tmp.name, "r", encoding="utf-8") as f:
+        html = f.read()
+    html = html.replace("</body>", VIEW_GUARD_HTML + "</body>")
+    with open(tmp.name, "w", encoding="utf-8") as f:
+        f.write(html)
     return tmp.name
 
 
@@ -433,6 +548,22 @@ with tab_graph:
             f"- <span style='color:{NODE_COLORS['Dataset']}'>●</span> Dataset",
             unsafe_allow_html=True
         )
+        st.markdown("**Edge types**")
+        edge_legend = {
+            "PROPOSES": "Paper → Method",
+            "ADDRESSES": "Paper → Task",
+            "USED_FOR": "Method → Task",
+            "EVALUATED_ON": "Method → Dataset",
+            "USES": "Paper → Dataset",
+        }
+        st.markdown(
+            "\n".join(
+                f"- <span style='color:{color}'>━</span> {rel} "
+                f"<span style='color:#888888'>({edge_legend[rel]})</span>"
+                for rel, color in EDGE_COLORS.items()
+            ),
+            unsafe_allow_html=True
+        )
 
     # --- Main area ---
     if mode == "By research topic":
@@ -489,6 +620,8 @@ with tab_gaps:
             df[["Category", "Task", "# Methods", "# Papers"]],
             width="stretch", hide_index=True
         )
+        csv_download_button(df[["Category", "Task", "# Methods", "# Papers"]],
+                            "rare_tasks.csv", "dl_rare_tasks")
         st.caption(f"Showing {len(df)} row(s)")
     else:
         st.info("No rare tasks at the current thresholds.")
@@ -503,6 +636,7 @@ with tab_gaps:
             "method": "Method", "paper_count": "# Papers",
         })
         st.dataframe(df, width="stretch", hide_index=True)
+        csv_download_button(df, "unevaluated_methods.csv", "dl_unevaluated")
     else:
         st.info("Every method is linked to at least one dataset.")
 
@@ -520,6 +654,7 @@ with tab_gaps:
             lambda x: ", ".join(sorted(x)) if x else "—"
         )
         st.dataframe(df, width="stretch", hide_index=True)
+        csv_download_button(df, "orphan_methods.csv", "dl_orphans")
     else:
         st.info("No orphan methods found.")
 
@@ -534,5 +669,6 @@ with tab_gaps:
         })
         df["Topics"] = df["Topics"].apply(lambda x: ", ".join(sorted(x)))
         st.dataframe(df, width="stretch", hide_index=True)
+        csv_download_button(df, "cross_topic_methods.csv", "dl_cross_topic")
     else:
         st.info("No cross-topic methods found.")

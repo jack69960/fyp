@@ -1,16 +1,17 @@
 import json
 import os
+import re
 from pathlib import Path
 from neo4j import GraphDatabase
 
 try:  # 读项目根目录的 .env，没有就退回下面的默认值
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
     pass
 
 # ==================== Configuration ====================
-# 默认连本机 Neo4j Community（C:\Users\jack\neo4j），可用环境变量覆盖。
+# 默认连本机 Neo4j Community，可用环境变量或 .env 覆盖。
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "fyp-neo4j-2026")
@@ -22,7 +23,7 @@ NULL_TOKENS = {"N/A", "NA", "NONE", "NULL", "-", ""}
 # ========================================================
 
 # Auto-detect the latest triples file (ignore any unmapped leftovers)
-DATA_DIR = Path("data/extracted")
+DATA_DIR = Path(__file__).resolve().parent / "data" / "extracted"
 candidates = [f for f in DATA_DIR.glob("triples_*.json") if "unmapped" not in f.name]
 if not candidates:
     raise FileNotFoundError(f"No triples file found in {DATA_DIR}")
@@ -39,12 +40,28 @@ def clean_dataset(value):
     return str(value).strip()
 
 
+def clean_task(value):
+    """Canonical task name: lowercase + collapsed whitespace; None for placeholders."""
+    if value is None:
+        return None
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    if not text or text.upper() in NULL_TOKENS:
+        return None
+    return text.lower()
+
+
 def clean_triple(t):
     """Convert a raw triple dict into a normalized dict ready for Neo4j.
-    Task is kept as-is (NO normalization)."""
+    Placeholder/empty method or task -> None (triple is dropped)."""
+    method = str(t.get("method") or "").strip()
+    if not method or method.upper() in NULL_TOKENS:
+        return None
+    task = clean_task(t.get("task"))
+    if not task:
+        return None
     return {
-        "method": t["method"].strip(),
-        "task": t["task"].strip(),
+        "method": method,
+        "task": task,
         "dataset": clean_dataset(t.get("dataset")),
         "confidence": t.get("confidence", 0.8),
         "arxiv_id": t.get("arxiv_id", "unknown"),
@@ -106,9 +123,16 @@ def main():
 
     print(f"Loaded {len(raw_triples)} raw triples")
 
-    # Only filter empty method/task; keep everything else as-is
-    cleaned = [clean_triple(t) for t in raw_triples if t.get("method") and t.get("task")]
-    print(f"After cleaning: {len(cleaned)} valid triples")
+    # Normalize task names (lowercase) and drop placeholder/null triples
+    cleaned = []
+    dropped = 0
+    for t in raw_triples:
+        c = clean_triple(t)
+        if c is None:
+            dropped += 1
+        else:
+            cleaned.append(c)
+    print(f"After cleaning: {len(cleaned)} valid triples ({dropped} dropped as empty/null)")
 
     importer = Neo4jImporter()
     try:
