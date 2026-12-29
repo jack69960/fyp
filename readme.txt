@@ -16,7 +16,8 @@ database is running and reads the bundled snapshot data/graph_export.json.
    takes a few minutes), then opens http://localhost:8501. Later runs start
    immediately.
 
-To stop everything: stop-app.bat
+To stop the app, end the running pythonw.exe process in Task Manager (and stop
+Neo4j separately if you use it).
 
 If Python is not found automatically, run setup.bat once from a console with
 the full path to your interpreter:
@@ -36,9 +37,6 @@ that case install Python from python.org or use setup.bat.
     setup.bat               create .venv + install dependencies (start-app.bat
                             runs this automatically on the first launch)
     start-app.bat           start Neo4j if installed, then Streamlit, then browser
-    stop-app.bat            stop Streamlit and Neo4j
-    install-autostart.bat   start the app hidden at every login
-    remove-autostart.bat    undo the above
 
 Every script resolves its own folder, so nothing has to be edited after the
 project is copied to another computer.
@@ -117,7 +115,7 @@ Force the bundled snapshot even when Neo4j is running:
     set FYP_FORCE_JSON=1
 
 If Neo4j is installed somewhere unusual, set NEO4J_HOME to its folder and
-start-app.bat / stop-app.bat will find it.
+start-app.bat will find it.
 
 PREREQUISITES
   * Windows 10/11, PowerShell
@@ -138,8 +136,7 @@ Over the internet, through Tailscale (both devices logged into the same
 account):
     http://<tailscale-ip>:8501
 
-Before the first connection from another device, double-click
-allow-remote-access.bat once and approve the UAC prompt: it opens TCP 8501 in
+Before the first connection from another device, allow inbound TCP 8501 in
 Windows Firewall for the private and public profiles.
 
 
@@ -168,7 +165,7 @@ app prefers those secrets when they exist.
     data/extracted/           extracted triples
     data/graph_export.json    graph snapshot consumed by the app
     .streamlit/config.toml    server address / port / theme
-    setup.bat, start-app.bat, stop-app.bat, ...   one-click scripts
+    setup.bat/.ps1, start-app.bat/.ps1   one-click setup / start scripts
 
 
 TROUBLESHOOTING
@@ -181,7 +178,8 @@ TROUBLESHOOTING
       run setup.bat again.
 
   * Port 8501 already in use
-      Run stop-app.bat, or start with `--server.port 8502`.
+      End the existing process using port 8501 in Task Manager, or run
+      `.\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8502`.
 
   * The graph area is blank
       The graph is drawn with vis-network loaded from a CDN, so the browser
